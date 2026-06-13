@@ -1,0 +1,390 @@
+import discord
+from discord.ext import commands
+import random
+import sqlite3
+
+def init_db():
+    conn = sqlite3.connect('statki_ranking.db')
+    cursor = conn.cursor()
+    cursor.execute('CREATE TABLE IF NOT EXISTS players (user_id INTEGER PRIMARY KEY, points INTEGER DEFAULT 0, wins INTEGER DEFAULT 0, losses INTEGER DEFAULT 0)')
+    conn.commit()
+    conn.close()
+
+init_db()
+
+def update_stats(user_id, points, is_win):
+    conn = sqlite3.connect('statki_ranking.db')
+    cursor = conn.cursor()
+    cursor.execute('SELECT * FROM players WHERE user_id = ?', (user_id,))
+    if not cursor.fetchone():
+        cursor.execute('INSERT INTO players (user_id) VALUES (?)', (user_id,))
+    if is_win:
+        cursor.execute('UPDATE players SET points = points + ?, wins = wins + 1 WHERE user_id = ?', (points, user_id))
+    else:
+        cursor.execute('UPDATE players SET points = points + ?, losses = losses + 1 WHERE user_id = ?', (points, user_id))
+    conn.commit()
+    conn.close()
+
+def get_top_players(limit=5):
+    conn = sqlite3.connect('statki_ranking.db')
+    cursor = conn.cursor()
+    cursor.execute('SELECT user_id, points, wins FROM players ORDER BY points DESC, wins DESC LIMIT ?', (limit,))
+    res = cursor.fetchall()
+    conn.close()
+    return res
+
+class Ship:
+    def __init__(self, size):
+        self.size = size
+        self.hits = 0
+        self.is_sunk = False
+    def hit(self):
+        self.hits += 1
+        if self.hits >= self.size:
+            self.is_sunk = True
+        return self.is_sunk
+
+class Board:
+    def __init__(self):
+        self.grid = [[0 for _ in range(10)] for _ in range(10)]
+        self.ships = []
+        self.ship_map = {}
+    def can_place(self, size, x, y, horizontal):
+        if horizontal:
+            if x + size > 10 or y < 0 or y >= 10 or x < 0: return False
+            for i in range(size):
+                if self.grid[y][x+i] != 0: return False
+        else:
+            if y + size > 10 or x < 0 or x >= 10 or y < 0: return False
+            for i in range(size):
+                if self.grid[y+i][x] != 0: return False
+        return True
+    def place_ship(self, ship, x, y, horizontal):
+        if not self.can_place(ship.size, x, y, horizontal): return False
+        if horizontal:
+            for i in range(ship.size):
+                self.grid[y][x+i] = 1
+                self.ship_map[(x+i, y)] = ship
+        else:
+            for i in range(ship.size):
+                self.grid[y+i][x] = 1
+                self.ship_map[(x, y+i)] = ship
+        self.ships.append(ship)
+        return True
+    def auto_place_all(self, sizes):
+        for size in sizes:
+            placed = False
+            while not placed:
+                x, y, h = random.randint(0, 9), random.randint(0, 9), random.choice([True, False])
+                placed = self.place_ship(Ship(size), x, y, h)
+    def receive_shot(self, x, y):
+        if self.grid[y][x] == 0:
+            self.grid[y][x] = 2
+            return "Pudło"
+        elif self.grid[y][x] == 1:
+            self.grid[y][x] = 3
+            ship = self.ship_map.get((x, y))
+            if ship and ship.hit():
+                return "Trafiony zatopiony!"
+            return "Trafiony"
+        return "Pudło" 
+    def all_sunk(self):
+        return len(self.ships) > 0 and all(s.is_sunk for s in self.ships)
+    def render(self, hide_ships=True):
+        emojis = {0: "🟦", 1: "🟦" if hide_ships else "🚢", 2: "⚪", 3: "💥"}
+        row_labels = ["A", "B", "C", "D", "E", "F", "G", "H", "I", "J"]
+        header = "```\n    0 1 2 3 4 5 6 7 8 9\n"
+        rows = []
+        for y in range(10):
+            row = f"{row_labels[y]}  " + "".join([emojis[self.grid[y][x]] for x in range(10)])
+            rows.append(row)
+        return header + "\n".join(rows) + "\n```"
+
+class GameSession:
+    def __init__(self, player_id):
+        self.player_id = player_id
+        self.player_board = Board()
+        self.bot_board = Board()
+        self.state = "PLACING"
+        self.ships_to_place = [4, 3, 3, 2, 2, 1, 1] 
+        self.bot_board.auto_place_all([4, 3, 3, 2, 2, 1, 1])
+    def bot_shoot(self):
+        available_shots = [(x, y) for y in range(10) for x in range(10) if self.player_board.grid[y][x] not in [2, 3]]
+        if not available_shots:
+            return 0, 0, "Brak strzałów"
+        x, y = random.choice(available_shots)
+        return x, y, self.player_board.receive_shot(x, y)
+
+class PvPSession:
+    def __init__(self, p1_id, p2_id, channel_id):
+        self.p1_id, self.p2_id, self.channel_id = p1_id, p2_id, channel_id
+        self.p1_board, self.p2_board = Board(), Board()
+        self.p1_ships, self.p2_ships = [4, 3, 3, 2, 2, 1, 1], [4, 3, 3, 2, 2, 1, 1]
+        self.p1_ready, self.p2_ready = False, False
+        self.active_player, self.state = p1_id, "PLACING"
+
+intents = discord.Intents.default()
+intents.message_content = True
+bot = commands.Bot(command_prefix='!', intents=intents)
+
+pve_sessions, pvp_sessions, player_to_pvp = {}, {}, {}
+pending_lobby = None
+
+class GameView(discord.ui.View):
+    def __init__(self, target_player_id, is_placing=True):
+        super().__init__(timeout=None)
+        self.target_player_id = target_player_id
+        self.is_placing = is_placing
+        self.chosen_row = None
+        self.chosen_col = None
+        self.chosen_dir = "h"
+
+        if self.is_placing:
+            row_options = [discord.SelectOption(label=chr(i), value=str(i-65)) for i in range(65, 75)]
+            self.row_select = discord.ui.Select(placeholder="Wybierz wiersz (A-J)", options=row_options, row=0)
+            self.row_select.callback = self.row_callback
+            self.add_item(self.row_select)
+
+            col_options = [discord.SelectOption(label=str(i), value=str(i)) for i in range(10)]
+            self.col_select = discord.ui.Select(placeholder="Wybierz kolumnę (0-9)", options=col_options, row=1)
+            self.col_select.callback = self.col_callback
+            self.add_item(self.col_select)
+
+            dir_options = [discord.SelectOption(label="Poziomo", value="h"), discord.SelectOption(label="Pionowo", value="v")]
+            self.dir_select = discord.ui.Select(placeholder="Wybierz kierunek", options=dir_options, row=2)
+            self.dir_select.callback = self.dir_callback
+            self.add_item(self.dir_select)
+
+            self.action_btn = discord.ui.Button(label="Postaw statek", style=discord.ButtonStyle.success, row=3)
+            self.action_btn.callback = self.action_callback
+            self.add_item(self.action_btn)
+
+            self.random_btn = discord.ui.Button(label="Rozmieść losowo", style=discord.ButtonStyle.secondary, row=3)
+            self.random_btn.callback = self.random_callback
+            self.add_item(self.random_btn)
+        else:
+            row_options = [discord.SelectOption(label=chr(i), value=str(i-65)) for i in range(65, 75)]
+            self.row_select = discord.ui.Select(placeholder="Wybierz wiersz (A-J)", options=row_options, row=0)
+            self.row_select.callback = self.row_callback
+            self.add_item(self.row_select)
+
+            col_options = [discord.SelectOption(label=str(i), value=str(i)) for i in range(10)]
+            self.col_select = discord.ui.Select(placeholder="Wybierz kolumnę (0-9)", options=col_options, row=1)
+            self.col_select.callback = self.col_callback
+            self.add_item(self.col_select)
+
+            self.action_btn = discord.ui.Button(label="Oddaj strzał", style=discord.ButtonStyle.danger, row=2)
+            self.action_btn.callback = self.action_callback
+            self.add_item(self.action_btn)
+
+    async def row_callback(self, interaction: discord.Interaction):
+        if interaction.user.id != self.target_player_id:
+            await interaction.response.send_message("To nie Twoja plansza do kontrolowania!", ephemeral=True)
+            return
+        self.chosen_row = int(interaction.data["values"][0])
+        self.row_select.placeholder = f"Wiersz: {chr(self.chosen_row + 65)}"
+        await interaction.response.edit_message(view=self)
+
+    async def col_callback(self, interaction: discord.Interaction):
+        if interaction.user.id != self.target_player_id:
+            await interaction.response.send_message("To nie Twoja plansza do kontrolowania!", ephemeral=True)
+            return
+        self.chosen_col = int(interaction.data["values"][0])
+        self.col_select.placeholder = f"Kolumna: {self.chosen_col}"
+        await interaction.response.edit_message(view=self)
+
+    async def dir_callback(self, interaction: discord.Interaction):
+        if interaction.user.id != self.target_player_id:
+            await interaction.response.send_message("To nie Twoja plansza do kontrolowania!", ephemeral=True)
+            return
+        self.chosen_dir = interaction.data["values"][0]
+        self.dir_select.placeholder = f"Kierunek: {'Poziomo' if self.chosen_dir == 'h' else 'Pionowo'}"
+        await interaction.response.edit_message(view=self)
+
+    async def random_callback(self, interaction: discord.Interaction):
+        uid = interaction.user.id
+        if uid != self.target_player_id:
+            await interaction.response.send_message("To nie Twoja plansza!", ephemeral=True)
+            return
+
+        if uid in pve_sessions:
+            s = pve_sessions[uid]
+            if s.state != "PLACING": return
+            s.player_board.auto_place_all(s.ships_to_place)
+            s.ships_to_place.clear()
+            s.state = "PLAYING"
+            await interaction.response.edit_message(content=f"Statki zostały rozmieszczone automatycznie! Zacznij strzelać.\nBaza bota:\n{s.bot_board.render()}\nTwoja plansza:\n{s.player_board.render(hide_ships=False)}", view=GameView(uid, is_placing=False))
+        elif uid in player_to_pvp:
+            sid = player_to_pvp[uid]
+            s = pvp_sessions[sid]
+            if s.state != "PLACING": return
+            is_p1 = uid == s.p1_id
+            b, ships = (s.p1_board, s.p1_ships) if is_p1 else (s.p2_board, s.p2_ships)
+            
+            if not ships:
+                await interaction.response.send_message("Twoje statki zostały już rozstawione!", ephemeral=True)
+                return
+
+            b.auto_place_all(ships)
+            ships.clear()
+            if is_p1: s.p1_ready = True
+            else: s.p2_ready = True
+            
+            empty_view = discord.ui.View()
+            await interaction.response.edit_message(content=f"Statki zostały rozmieszczone automatycznie! Czekaj na rywala.\n{b.render(hide_ships=False)}", view=empty_view)
+            
+            if s.p1_ready and s.p2_ready:
+                s.state = "PLAYING"
+                channel = bot.get_channel(s.channel_id)
+                opp_board = s.p2_board if s.active_player == s.p1_id else s.p1_board
+                await channel.send(f"⚓ **BITWA ROZPOCZĘTA!** Zaczyna <@{s.active_player}>.\nPlansza przeciwnika:\n{opp_board.render()}", view=GameView(s.active_player, is_placing=False))
+
+    async def action_callback(self, interaction: discord.Interaction):
+        uid = interaction.user.id
+        if uid != self.target_player_id:
+            await interaction.response.send_message("To nie Twoja kolej/plansza!", ephemeral=True)
+            return
+            
+        if self.chosen_row is None or self.chosen_col is None:
+            await interaction.response.send_message("Musisz wybrać wiersz i kolumnę!", ephemeral=True)
+            return
+
+        if uid in pve_sessions:
+            s = pve_sessions[uid]
+            if s.state == "PLACING":
+                h = self.chosen_dir == "h"
+                if s.player_board.place_ship(Ship(s.ships_to_place[0]), self.chosen_col, self.chosen_row, h):
+                    s.ships_to_place.pop(0)
+                    if not s.ships_to_place:
+                        s.state = "PLAYING"
+                        await interaction.response.edit_message(content=f"Wszystkie statki rozstawione! Zacznij strzelać.\nBaza bota:\n{s.bot_board.render()}\nTwoja plansza:\n{s.player_board.render(hide_ships=False)}", view=GameView(uid, is_placing=False))
+                    else:
+                        await interaction.response.edit_message(content=f"Statek ustawiony. Zostało: {s.ships_to_place}\n{s.player_board.render(hide_ships=False)}", view=GameView(uid, is_placing=True))
+                else:
+                    await interaction.response.send_message("Nie można tutaj postawić statku!", ephemeral=True)
+            
+            elif s.state == "PLAYING":
+                if s.bot_board.grid[self.chosen_row][self.chosen_col] in [2, 3]:
+                    await interaction.response.send_message("To pole było już ostrzelane!", ephemeral=True)
+                    return
+                res = s.bot_board.receive_shot(self.chosen_col, self.chosen_row)
+                if s.bot_board.all_sunk():
+                    update_stats(uid, 3, True)
+                    await interaction.response.edit_message(content=f"🎉 WYGRAŁEŚ!\nBaza bota:\n{s.bot_board.render(False)}", view=None)
+                    del pve_sessions[uid]
+                    return
+                bx, by, bres = s.bot_shoot()
+                if s.player_board.all_sunk():
+                    update_stats(uid, -1, False)
+                    await interaction.response.edit_message(content=f"❌ PRZEGRAŁEŚ!\nBaza bota:\n{s.bot_board.render(False)}", view=None)
+                    del pve_sessions[uid]
+                    return
+                await interaction.response.edit_message(content=f"Twój strzał: {res}, Strzał bota: {bres}\nBaza bota:\n{s.bot_board.render()}\nTwoja plansza:\n{s.player_board.render(False)}", view=GameView(uid, is_placing=False))
+
+        elif uid in player_to_pvp:
+            sid = player_to_pvp[uid]
+            s = pvp_sessions[sid]
+            
+            if s.state == "PLACING":
+                is_p1 = uid == s.p1_id
+                b, ships = (s.p1_board, s.p1_ships) if is_p1 else (s.p2_board, s.p2_ships)
+                h = self.chosen_dir == "h"
+                if ships and b.place_ship(Ship(ships[0]), self.chosen_col, self.chosen_row, h):
+                    ships.pop(0)
+                    if not ships:
+                        if is_p1: s.p1_ready = True
+                        else: s.p2_ready = True
+                        empty_view = discord.ui.View()
+                        await interaction.response.edit_message(content=f"Zakończyłeś rozstawianie! Czekaj na rywala.\n{b.render(hide_ships=False)}", view=empty_view)
+                        if s.p1_ready and s.p2_ready:
+                            s.state = "PLAYING"
+                            channel = bot.get_channel(s.channel_id)
+                            opp_board = s.p2_board if s.active_player == s.p1_id else s.p1_board
+                            await channel.send(f"⚓ **BITWA ROZPOCZĘTA!** Zaczyna <@{s.active_player}>.\nPlansza przeciwnika:\n{opp_board.render()}", view=GameView(s.active_player, is_placing=False))
+                    else:
+                        await interaction.response.edit_message(content=f"Zostało do rozstawienia: {ships}\n{b.render(hide_ships=False)}", view=GameView(uid, is_placing=True))
+                else:
+                    await interaction.response.send_message("Nie można tutaj postawić statku!", ephemeral=True)
+                    
+            elif s.state == "PLAYING":
+                if uid != s.active_player:
+                    await interaction.response.send_message("To nie Twoja kolej!", ephemeral=True)
+                    return
+                is_p1 = uid == s.p1_id
+                target, opp = (s.p2_board, s.p2_id) if is_p1 else (s.p1_board, s.p1_id)
+                if target.grid[self.chosen_row][self.chosen_col] in [2, 3]:
+                    await interaction.response.send_message("To pole było już ostrzelane!", ephemeral=True)
+                    return
+                res = target.receive_shot(self.chosen_col, self.chosen_row)
+                channel = bot.get_channel(s.channel_id)
+                if target.all_sunk():
+                    update_stats(uid, 3, True); update_stats(opp, -1, False)
+                    await interaction.response.edit_message(content=f"Zatwierdzono strzał. Gra zakończona.", view=None)
+                    await channel.send(f"🎉 **WYGRAŁ <@{uid}>!** Gratulacje.\nOstateczna plansza przegranego:\n{target.render(False)}")
+                    del player_to_pvp[s.p1_id]
+                    del player_to_pvp[s.p2_id]
+                    del pvp_sessions[sid]
+                    return
+                s.active_player = opp
+                next_target = s.p1_board if opp == s.p2_id else s.p2_board
+                await interaction.response.edit_message(content=f"Zatwierdzono strzał.", view=None)
+                await channel.send(f"Wynik strzału użytkownika <@{uid}>: {res}. Teraz kolej: <@{opp}>\nPlansza przeciwnika:\n{next_target.render()}", view=GameView(opp, is_placing=False))
+
+@bot.event
+async def on_ready():
+    print(f'Zalogowano pomyslnie jako: {bot.user.name}')
+
+@bot.command(name='ranking')
+async def ranking(ctx):
+    top = get_top_players()
+    if not top:
+        await ctx.send("Ranking jest pusty!")
+        return
+    res = "🏆 **TOP GRACZY**\n"
+    for i, (uid, pts, wins) in enumerate(top, 1):
+        try:
+            u = await bot.fetch_user(uid)
+            name = u.display_name
+        except:
+            name = f"Gracz_{uid}"
+        res += f"{i}. {name} - Pkt: {pts}, Wygrane: {wins}\n"
+    await ctx.send(res)
+
+@bot.command(name='play')
+async def play(ctx):
+    view = discord.ui.View()
+    pvp_btn = discord.ui.Button(label="Gra PvP", style=discord.ButtonStyle.primary)
+    bot_btn = discord.ui.Button(label="Gra z Botem", style=discord.ButtonStyle.success)
+    
+    async def pvp_callback(interaction):
+        global pending_lobby
+        if pending_lobby is None:
+            pending_lobby = interaction.user
+            await interaction.response.send_message(f"{interaction.user.mention} oczekuje na przeciwnika! Ktoś inny niech kliknie 'Gra PvP'.")
+        elif pending_lobby.id == interaction.user.id:
+            await interaction.response.send_message("Już czekasz na przeciwnika!", ephemeral=True)
+        else:
+            p1, p2 = pending_lobby, interaction.user
+            pending_lobby = None
+            sid = f"{p1.id}-{p2.id}"
+            session = PvPSession(p1.id, p2.id, interaction.channel_id)
+            pvp_sessions[sid] = session
+            player_to_pvp[p1.id] = player_to_pvp[p2.id] = sid
+            await interaction.response.send_message(f"Mecz {p1.mention} vs {p2.mention} rozpoczęty! Rozstawcie statki w DM.")
+            for p in [p1, p2]:
+                session_board = session.p1_board if p.id == p1.id else session.p2_board
+                session_ships = session.p1_ships if p.id == p1.id else session.p2_ships
+                await p.send(f"Faza rozstawiania! Statki do ustawienia: {session_ships}\nUżyj menu poniżej:\n{session_board.render(hide_ships=False)}", view=GameView(p.id, is_placing=True))
+
+    async def bot_callback(interaction):
+        uid = interaction.user.id
+        pve_sessions[uid] = GameSession(uid)
+        s = pve_sessions[uid]
+        await interaction.response.send_message(f"Gra z botem rozpoczęta! Rozstaw statki: {s.ships_to_place}\n{s.player_board.render(hide_ships=False)}", view=GameView(uid, is_placing=True))
+
+    pvp_btn.callback = pvp_callback
+    bot_btn.callback = bot_callback
+    view.add_item(pvp_btn); view.add_item(bot_btn)
+    await ctx.send("Witaj w grze Statki! Wybierz tryb rozgrywki:", view=view)
+
+
